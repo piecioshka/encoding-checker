@@ -7,13 +7,48 @@ export interface EncodingResult {
     error?: NodeJS.ErrnoException;
 }
 
-function fetchCharset(file: string): Promise<EncodingResult> {
-    return new Promise<EncodingResult>((resolve) => {
+export type SkipReason = "empty" | "binary";
+
+export interface VerifyOptions {
+    /** Check binary files too instead of skipping them (default: false). */
+    includeBinary?: boolean;
+    /** Called for every file skipped because it is empty or binary. */
+    onSkip?: (file: string, reason: SkipReason) => void;
+}
+
+// Same heuristic as git: a NUL byte in the first 8000 bytes means binary.
+const BINARY_SNIFF_LENGTH = 8000;
+
+// Byte order marks of UTF-16 and UTF-32: such files contain NUL bytes, but
+// they are text and their encoding is exactly what this tool should report.
+const UNICODE_BOMS = [
+    Buffer.from([0x00, 0x00, 0xfe, 0xff]),
+    Buffer.from([0xff, 0xfe]),
+    Buffer.from([0xfe, 0xff]),
+];
+
+export function isBinary(data: Buffer): boolean {
+    if (UNICODE_BOMS.some((bom) => data.subarray(0, bom.length).equals(bom))) {
+        return false;
+    }
+    return data.subarray(0, BINARY_SNIFF_LENGTH).includes(0x00);
+}
+
+type Detection = EncodingResult | { file: string; skipped: SkipReason };
+
+function fetchCharset(file: string, includeBinary: boolean): Promise<Detection> {
+    return new Promise<Detection>((resolve) => {
         fs.readFile(file, (error, data) => {
             if (error) {
-                return resolve({
-                    error: error,
-                });
+                return resolve({ file, error });
+            }
+
+            if (data.length === 0) {
+                return resolve({ file, skipped: "empty" });
+            }
+
+            if (!includeBinary && isBinary(data)) {
+                return resolve({ file, skipped: "binary" });
             }
 
             const result = jschardet.detect(data);
@@ -74,17 +109,36 @@ export function isIgnored(encoding: string, ignored: string[]): boolean {
  * encoding is not listed in `ignoreEncoding`. The list may be an array or a
  * comma-separated string; names are compared case-insensitively, with aliases
  * (`utf8` = `utf-8`) and ASCII files accepted as UTF-8.
+ *
+ * Empty files have no encoding and are always skipped. Binary files (a NUL
+ * byte in the first 8000 bytes, without a UTF-16/32 BOM) are skipped unless
+ * `options.includeBinary` is set. Skipped files are not returned; use
+ * `options.onSkip` to see them. Files that can't be read are returned with
+ * `file` and `error`.
  */
 export async function verify(
     ignoreEncoding: string | string[],
-    matches: string[]
+    matches: string[],
+    options: VerifyOptions = {}
 ): Promise<EncodingResult[]> {
     const files = matches.filter(isFile);
     const ignored = parseEncodings(ignoreEncoding);
+    const includeBinary = options.includeBinary === true;
 
-    const charset = await Promise.all(files.map(fetchCharset));
+    const detections = await Promise.all(
+        files.map((file) => fetchCharset(file, includeBinary))
+    );
 
-    return charset.filter(({ encoding }) => {
-        return encoding === undefined || !isIgnored(encoding, ignored);
+    const results: EncodingResult[] = [];
+    detections.forEach((detection) => {
+        if ("skipped" in detection) {
+            options.onSkip?.(detection.file, detection.skipped);
+            return;
+        }
+        const { encoding } = detection;
+        if (encoding === undefined || !isIgnored(encoding, ignored)) {
+            results.push(detection);
+        }
     });
+    return results;
 }

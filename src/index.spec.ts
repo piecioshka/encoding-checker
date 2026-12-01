@@ -333,3 +333,90 @@ describe("Ignored encodings", () => {
         expect(result).toHaveLength(2);
     });
 });
+
+describe("Empty and binary files", () => {
+    const tmpDir = path.join(__dirname, "..", "tmp");
+    fs.mkdirSync(tmpDir, { recursive: true });
+    const fixtures = fs.mkdtempSync(path.join(tmpDir, "skip-"));
+
+    afterAll(() => {
+        fs.rmSync(fixtures, { recursive: true, force: true });
+    });
+
+    const emptyFile = path.join(fixtures, ".gitkeep");
+    const pngFile = path.join(fixtures, "pixel.png");
+    const utf16File = path.join(fixtures, "utf16.txt");
+    const utf8File = path.join(fixtures, "utf8.txt");
+
+    fs.writeFileSync(emptyFile, "");
+    // A real 1x1 PNG: the signature and the IHDR chunk contain NUL bytes.
+    fs.writeFileSync(
+        pngFile,
+        Buffer.from(
+            "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489" +
+                "0000000d49444154789c63f8ffff3f0005fe02fea73581840000000049454e44ae426082",
+            "hex"
+        )
+    );
+    // UTF-16LE with a BOM: has NUL bytes, but it is text, not binary.
+    fs.writeFileSync(utf16File, Buffer.from("fffe680069000a00", "hex"));
+    fs.writeFileSync(utf8File, Buffer.from("5a61c5bcc3b3c582c4870a", "hex"));
+
+    it("should skip empty files", async () => {
+        expect(await verify("utf-8", [emptyFile])).toEqual([]);
+        expect(await verify("", [emptyFile])).toEqual([]);
+    });
+
+    it("should skip binary files (NUL byte in the first 8000 bytes)", async () => {
+        expect(await verify("utf-8", [pngFile])).toEqual([]);
+    });
+
+    it("should check binary files when includeBinary is set", async () => {
+        const result = await verify("utf-8", [pngFile], {
+            includeBinary: true,
+        });
+        expect(result).toHaveLength(1);
+        expect(result[0].file).toBe(pngFile);
+    });
+
+    it("should not treat UTF-16 text with a BOM as binary", async () => {
+        const result = await verify("utf-8", [utf16File]);
+        expect(result).toEqual([{ file: utf16File, encoding: "utf-16le" }]);
+    });
+
+    it("should report skipped files through onSkip", async () => {
+        const skipped: string[] = [];
+        await verify("utf-8", [emptyFile, pngFile, utf8File], {
+            onSkip: (file, reason) => skipped.push(`${reason}:${file}`),
+        });
+        expect(skipped.sort()).toEqual(
+            [`binary:${pngFile}`, `empty:${emptyFile}`].sort()
+        );
+    });
+
+    it("should still report utf-8 text files", async () => {
+        expect(await verify("ascii", [utf8File])).toEqual([
+            { file: utf8File, encoding: "utf-8" },
+        ]);
+    });
+});
+
+describe("Read errors", () => {
+    it("should keep the file path in entries with an error", async () => {
+        if (process.platform === "win32") return;
+        const tmpDir = path.join(__dirname, "..", "tmp");
+        fs.mkdirSync(tmpDir, { recursive: true });
+        const file = path.join(tmpDir, "unreadable-path.txt");
+        fs.writeFileSync(file, "x");
+        fs.chmodSync(file, 0o000);
+        try {
+            const result = await verify("utf-8", [file]);
+            expect(result).toHaveLength(1);
+            expect(result[0].file).toBe(file);
+            expect(result[0].error).toBeDefined();
+        } finally {
+            fs.chmodSync(file, 0o644);
+            fs.unlinkSync(file);
+        }
+    });
+});
