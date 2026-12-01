@@ -37,15 +37,54 @@ function isFile(path: string): boolean {
     }
 }
 
+// Alternative spellings mapped to the names reported by `jschardet`.
+const ALIASES: Record<string, string> = {
+    utf8: "utf-8",
+    "us-ascii": "ascii",
+    latin1: "iso-8859-1",
+};
+
+// Encodings that are subsets of another one: a file detected as the key is
+// also valid in every listed encoding (ASCII bytes are valid UTF-8).
+const SUBSETS: Record<string, string[]> = {
+    ascii: ["utf-8"],
+};
+
+export function normalizeEncoding(name: string): string {
+    const lowered = name.trim().toLowerCase();
+    return ALIASES[lowered] ?? lowered;
+}
+
+export function parseEncodings(encodings: string | string[]): string[] {
+    const list = Array.isArray(encodings) ? encodings : [encodings];
+    return list
+        .flatMap((item) => item.split(","))
+        .map(normalizeEncoding)
+        .filter((item) => item !== "");
+}
+
+export function isIgnored(encoding: string, ignored: string[]): boolean {
+    const detected = normalizeEncoding(encoding);
+    const compatible = [detected, ...(SUBSETS[detected] ?? [])];
+    return compatible.some((item) => ignored.includes(item));
+}
+
+/**
+ * Detects the encoding of every file in `matches` and returns the ones whose
+ * encoding is not listed in `ignoreEncoding`. The list may be an array or a
+ * comma-separated string; names are compared case-insensitively, with aliases
+ * (`utf8` = `utf-8`) and ASCII files accepted as UTF-8.
+ */
 export async function verify(
-    ignoreEncoding: string,
+    ignoreEncoding: string | string[],
     matches: string[]
 ): Promise<EncodingResult[]> {
     const files = matches.filter(isFile);
+    const ignored = parseEncodings(ignoreEncoding);
 
     const charset = await Promise.all(files.map(fetchCharset));
 
     return charset.filter(({ encoding }) => {
-        return encoding !== ignoreEncoding;
+        return encoding === undefined || !isIgnored(encoding, ignored);
     });
 }

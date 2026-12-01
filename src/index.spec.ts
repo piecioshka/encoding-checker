@@ -1,6 +1,6 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, afterAll } from "vitest";
 import { verify } from "./index";
-import glob from "glob-promise";
+import { glob } from "glob";
 import * as fs from "fs";
 import * as path from "path";
 import * as jschardet from "jschardet";
@@ -19,7 +19,7 @@ vi.mock("jschardet", async (importOriginal) => {
 
 describe("General", () => {
     it("should works with single file", () => {
-        return verify("utf-8", [__filename]).then((result) => {
+        return verify("iso-8859-1", [__filename]).then((result) => {
             expect(result).toEqual(expect.any(Array));
             expect(result.length).toEqual(1);
             expect(result[0].encoding).toEqual("ascii");
@@ -29,11 +29,12 @@ describe("General", () => {
 
     it("should works with many files", () => {
         return glob("*")
-            .then((files) => verify("utf-8", files))
+            .then((files) => verify("", files))
             .then((result) => {
                 expect(result).toEqual(expect.any(Array));
+                expect(result.length).toBeGreaterThan(0);
                 result.forEach(({ encoding }) => {
-                    expect(encoding).toEqual("ascii");
+                    expect(["ascii", "utf-8"]).toContain(encoding);
                 });
             });
     });
@@ -81,7 +82,7 @@ describe("General", () => {
     it("should handle mixed valid and invalid files", () => {
         const validFile = __filename;
         const invalidFile = "/path/to/nonexistent.txt";
-        return verify("utf-8", [validFile, invalidFile]).then((result) => {
+        return verify("iso-8859-1", [validFile, invalidFile]).then((result) => {
             expect(result).toEqual(expect.any(Array));
             // Invalid file is filtered out by isFile
             expect(result.length).toEqual(1);
@@ -132,7 +133,7 @@ describe("General", () => {
             }
         });
 
-        const result = await verify("utf-8", validFiles);
+        const result = await verify("iso-8859-1", validFiles);
         expect(result).toEqual(expect.any(Array));
         expect(result.length).toBeGreaterThan(0);
 
@@ -246,5 +247,89 @@ describe("General", () => {
                 fs.unlinkSync(tmpFile);
             }
         }
+    });
+});
+
+describe("Ignored encodings", () => {
+    const tmpDir = path.join(__dirname, "..", "tmp");
+    fs.mkdirSync(tmpDir, { recursive: true });
+    const fixtures = fs.mkdtempSync(path.join(tmpDir, "fixtures-"));
+
+    afterAll(() => {
+        fs.rmSync(fixtures, { recursive: true, force: true });
+    });
+
+    const asciiFile = path.join(fixtures, "ascii.txt");
+    const utf8File = path.join(fixtures, "utf8.txt");
+    const cp1250File = path.join(fixtures, "cp1250.txt");
+
+    fs.writeFileSync(asciiFile, "plain ascii text\n");
+    // The same Polish pangram in UTF-8 and in Windows-1250. Kept as hex so
+    // this spec file stays pure ASCII (other tests detect its own encoding).
+    fs.writeFileSync(
+        utf8File,
+        Buffer.from(
+            "5a61c5bcc3b3c582c4872067c499c59b6cc485206a61c5bac5842e20" +
+                "5063686ec485c48720772074c49920c582c3b364c5ba206a65c5bc61" +
+                "206c7562206fc59b6d20736b727a79c584206669672e0a",
+            "hex"
+        )
+    );
+    fs.writeFileSync(
+        cp1250File,
+        Buffer.from(
+            "5a61bff3b3e62067ea9c6cb9206a619ff12e205063686eb9e620772074" +
+                "ea20b3f3649f206a65bf61206c7562206f9c6d20736b727a79f12066" +
+                "69672e0a",
+            "hex"
+        )
+    );
+
+    const encodingOf = async (file: string) =>
+        (await verify("", [file]))[0].encoding;
+
+    it("should compare encodings case-insensitively", async () => {
+        const encoding = await encodingOf(utf8File);
+        expect(encoding).toBe("utf-8");
+        expect(await verify("UTF-8", [utf8File])).toEqual([]);
+    });
+
+    it("should treat utf8 as an alias of utf-8", async () => {
+        expect(await verify("utf8", [utf8File])).toEqual([]);
+        expect(await verify("UTF8", [utf8File])).toEqual([]);
+    });
+
+    it("should treat ascii files as compatible with utf-8", async () => {
+        expect(await encodingOf(asciiFile)).toBe("ascii");
+        expect(await verify("utf-8", [asciiFile])).toEqual([]);
+    });
+
+    it("should not treat utf-8 files as compatible with ascii", async () => {
+        const result = await verify("ascii", [asciiFile, utf8File]);
+        expect(result.map(({ file }) => file)).toEqual([utf8File]);
+    });
+
+    it("should accept a comma-separated list", async () => {
+        const cp1250Encoding = await encodingOf(cp1250File);
+        expect(cp1250Encoding).not.toBe("utf-8");
+
+        const all = [asciiFile, utf8File, cp1250File];
+        expect(await verify(`utf-8, ${cp1250Encoding}`, all)).toEqual([]);
+
+        const result = await verify("utf-8", all);
+        expect(result.map(({ file }) => file)).toEqual([cp1250File]);
+    });
+
+    it("should accept an array of encodings", async () => {
+        const cp1250Encoding = await encodingOf(cp1250File);
+        const all = [asciiFile, utf8File, cp1250File];
+        expect(await verify(["UTF-8", cp1250Encoding ?? ""], all)).toEqual(
+            []
+        );
+    });
+
+    it("should not filter anything when no encoding is given", async () => {
+        const result = await verify("", [asciiFile, utf8File]);
+        expect(result).toHaveLength(2);
     });
 });
